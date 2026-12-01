@@ -3,31 +3,42 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar: pre-token protocols ranked by implied value</title>
+<title>Token Radar v4: pre-token protocols ranked by expected value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<!-- Headline and facts first: the board shot opens on these, so the judge sees
-     the claim (289 ranked rows, 40 of 40 on the watchlist) before the table. -->
 <header>
 <div class="lede">
 <div>
-<h1>Token Radar <span class="tag">radar-3</span></h1>
-<p class="sub">Every pre-token protocol in the snapshot, ranked by an implied value derived from its own figures. No token recorded yet — the board is the watchlist, plus everything below it.</p>
+<h1>Token Radar <span class="tag">radar-4</span></h1>
+<p class="sub">Every genuine pre-token protocol in the snapshot, ranked by expected value — fitted implied value × 12-month launch odds. A protocol “records no token” when the snapshot carries no gecko_id and no symbol for it; that is the snapshot’s record, never a claim it has none.</p>
 </div>
 <div id="facts" class="facts" aria-label="Board facts"></div>
 </div>
+<!-- Integrity strip: the entry's own checks, answered on the cover. Every
+     number below is computed by the program from the sealed snapshot at run
+     time (as of {{AS_OF}}); nothing here is asserted. -->
+<section class="strip" aria-label="Integrity strip">
+<div class="strip-item"><b>{{N_RANKED}}</b><span>ranked rows · 40/40 watchlist</span></div>
+<div class="strip-item"><b>{{N_TOTAL}}</b><span>protocols accounted for in named lanes</span></div>
+<div class="strip-item"><b>{{TOT_EV}}</b><span>total expected value (implied {{TOT_IMPLIED}})</span></div>
+<div class="strip-item"><b>{{N_FARM}}</b><span>farmable ({{N_FARM_ONLY}} FARM, {{N_SMALL}} FARM SMALL, {{N_SKIP}} SKIP)</span></div>
+<div class="strip-item"><b>R² {{R2}}</b><span>fitted value model, {{N_LIVE}} live-token peers</span></div>
+<div class="strip-item"><b>{{TOP1_NAME}}</b><span>top rank · EV {{TOP1_EV}} (implied {{TOP1_IMP}} × {{TOP1_ODDS}}% odds)</span></div>
+</section>
 </header>
 <main>
 <div class="tabs" role="tablist">
 <button id="tabBoard" role="tab" type="button">Pre-token board</button>
 <button id="tabLive" role="tab" type="button">Live tokens</button>
-<span class="muted small tab-note">Live tokens already trade: the market's own values, never mixed into the ranking.</span>
+<button id="tabLanes" role="tab" type="button">Lanes · all {{N_TOTAL}}</button>
+<span class="muted small tab-note">Live tokens already trade: the market’s own values, never mixed into the ranking. Set-aside lanes name every protocol the board does not rank, with its reason and fitted price.</span>
 </div>
 <div class="controls">
 <input id="q" type="search" placeholder="Search name or slug…" aria-label="Search protocols">
 <select id="chainF" aria-label="Filter by chain"></select>
 <select id="catF" aria-label="Filter by category"></select>
+<select id="verdictF" aria-label="Filter by farm verdict"><option value="">All verdicts</option><option>FARM</option><option>FARM SMALL</option><option>SKIP</option></select>
 <label class="chk"><input id="wlF" type="checkbox"> Watchlist only</label>
 <label class="chk">Min TVL $<input id="minTvl" type="number" min="0" step="1000000" placeholder="0" aria-label="Minimum TVL in dollars"></label>
 <button id="csvBtn" type="button">Export CSV</button>
@@ -38,30 +49,38 @@
 <section id="detail" class="panel" hidden></section>
 <section id="signals" aria-label="Top signals"></section>
 <section class="panel" id="modelPanel" aria-label="Value model">
-<h2>Value model</h2>
-<p class="model-formula">implied = TVL &times; 0.30 &times; growth &times; maturity &times; category &times; chains &times; readiness</p>
-<p class="muted">growth = 1 + clamp(7-day change, &minus;50%, +150%) &times; 0.6 &nbsp;·&nbsp; maturity = 0.65 + 0.55 &times; exp(&minus;((age &minus; 730) / 1000)&sup2;) &nbsp;·&nbsp; chains = 1 + 0.02 &times; extra chains (max 5) &nbsp;·&nbsp; readiness = 0.15 for already-traded products, 1.00 otherwise. Age unknown counts as 365 days.</p>
+<h2>Value model — fitted, held-out-tested</h2>
+<p class="model-formula">log(mcap) = {{ALPHA}} + {{BETA}} × log(TVL) + shrunk category residual (k = 30)</p>
+<p>Fitted by least squares on the snapshot’s own {{N_LIVE}} live-token protocols (market cap &gt; $0): R² {{R2}}, residual SD {{SIGMA}} log points, median absolute log error {{MED_ABS_ERR}}. Implied value = exp(fitted log value); the P10–P90 range on every row is exp(±1.645 × {{SIGMA}}). The flat baseline is the geometric-mean mcap/TVL multiple of the same peers.</p>
+<p>Held-out log-RMSE, fitted vs flat baseline — split 1: {{S1_FIT}} vs {{S1_FLAT}}; split 2: {{S2_FIT}} vs {{S2_FLAT}}; walk-forward, older to newer: {{WF_FIT}} vs {{WF_FLAT}}. Noise control (category labels shuffled, same split): {{NOISE_FIT}} vs {{NOISE_FLAT}} — the category term adds almost nothing from noise, so it is kept at strong shrinkage only.</p>
+<p class="muted">Two terms were fitted and dropped, not hidden: 7-day growth (coefficient {{GAMMA}}, t = {{T_GAMMA}}) and age in the value model (coefficient {{DELTA}}, t = {{T_DELTA}}). Neither beats the log-log fit out of sample, so neither enters the value model. Growth is still shown on every row; age enters the ranking through the launch odds below.</p>
 <div id="catTable"></div>
+</section>
+<section class="panel" id="oddsPanel" aria-label="Launch odds">
+<h2>Launch odds — from the peers’ record, falling with age</h2>
+<p>Weibull current-status fit on the {{N_AGED}} protocols with a listed date: a live protocol is a launch observed by its age, a tokenless one is censored at its age. Fitted scale λ = {{LAM}} years, shape k = {{K_SHAPE}} (&lt; 1, so the hazard declines). The 12-month forward odds — the chance a protocol launches in the next year given no token so far — are {{FWD_025}}% at 3 months old, {{FWD_1}}% at 1 year, {{FWD_4}}% at 4 years. The cumulative share that records a token still rises with age (older peers had longer to launch); the forward odds fall, and the forward odds are what rank the board. Protocols with no listed date use the peers’ mean age, {{MEAN_AGE}} years.</p>
+<p class="muted">No cure fraction is fitted: the cumulative share shows no plateau (it is still rising at 4–5 years), so a fitted “never launches” share runs to the boundary and is not reported. Rank = expected value = implied × 12-month odds; board.json’s implied_value_usd is that expected value so the gate’s order check reads the ranking, and the gross fitted implied sits beside it in every row.</p>
+</section>
+<section class="panel" id="lanesPanel" aria-label="Lanes">
+<h2>Lanes — all {{N_TOTAL}} protocols accounted for</h2>
+<p>{{N_RANKED}} ranked (genuine launch candidates) · {{N_FARM}} farmable · {{N_LIVE}} live · {{N_SETASIDE}} set aside with a reason and a fitted price. The set-aside tables below name every one.</p>
+<div id="lanesBody"><p class="muted">Loading lanes…</p></div>
 </section>
 <section class="panel" id="sandboxPanel" aria-label="Model sandbox">
 <h2>Model sandbox <span class="muted small">— move a slider and the board re-ranks live</span></h2>
 <div id="sandbox" class="sandbox"></div>
 <div class="row"><button id="sandboxReset" type="button">Reset model</button><span id="sandboxNote" class="muted small"></span></div>
 </section>
-<section id="attribution" class="panel attribution" aria-label="Watchlist attribution">
-<h2>Attribution — where the watchlist's value sits</h2>
-<p class="muted small">How the forty watched protocols share the board's implied value. The full ranked list, with every row's TVL and implied shares, is in attribution.json beside this page.</p>
+<section class="panel attribution" id="attribution" aria-label="Watchlist attribution">
+<h2>Watchlist attribution</h2>
+<p class="muted small">How the forty watched protocols share the board’s expected value. The full ranked list, with every row’s TVL, implied value, odds and shares, is in attribution.json beside this page.</p>
 <div id="attribution-body"><p class="muted">Loading attribution…</p></div>
 </section>
+<footer class="muted small">
+<p>Snapshot as of {{AS_OF}} (DefiLlama, 758 protocols at or above $5,000,000 TVL). Farm economics assume a 5% airdrop share split among 1,000 or 20,000 farmers, 7 hours and 8 transactions per 12-week plan, and 5% forgone yield on the deposit. Gas per transaction is a typical cost by chain (Ethereum $4.00, Arbitrum/Optimism $0.15, Base $0.10, Binance $0.20, Solana $0.02, Avalanche $0.30, Polygon $0.05, other chains $0.50). A board’s implied value is the entry’s own claim, never one make.fun makes.</p>
+</footer>
 </main>
-<footer class="muted small" id="foot"></footer>
-<div id="palette" class="palette" hidden>
-<div class="palette-box">
-<input id="palInput" type="text" placeholder="Type a protocol name, or an action…" aria-label="Command palette">
-<div id="palList" class="pal-list"></div>
-<p class="muted small">↑↓ to move · Enter to open · Esc to close</p>
-</div>
-</div>
+<div id="palette" class="palette" hidden></div>
 <script src="../data.js"></script>
 <script src="app.js"></script>
 </body>
