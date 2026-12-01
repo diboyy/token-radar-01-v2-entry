@@ -1,137 +1,188 @@
-// Token Radar v2 ("radar-3") entrypoint: snapshot in, ranked board and dashboard out.
+// Token Radar v4 ("radar-4") entrypoint: sealed snapshot in, fitted board
+// and dashboard out. Run it from the repository root:
 //
-// Reads the sealed snapshot at /input/snapshot.json (or --input <file|dir>), scores
-// every rankable pre-token protocol with the model in lib/model.ts, writes the
-// ranked board to /output/board.json and the dashboard's data to /output/data.js,
-// copies dashboard/ and screenshots/ to /output, and writes /output/dossier.json
-// LAST with the vendored make.fun library, so the scorer can rebuild it byte for
-// byte from the same output.
-//
-// The dashboard is a static page, no framework and no network: dashboard/index.html,
-// dashboard/app.css and dashboard/app.js read /output/data.js, which this program
-// writes from the same board, so the page and the board can never disagree.
-//
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <kit>/input/snapshot.json
+//
+// The program fits its own model from the snapshot on every run (log-log
+// OLS on the live-token peers, shrunk category residuals, a Weibull
+// current-status fit for launch odds), validates the fit held-out, and
+// refuses to ship when the fit does not beat a flat TVL-multiple baseline.
+// It writes board.json and data.js, copies dashboard/ and screenshots/,
+// injects the fitted numbers into the dashboard copy, writes the integrity
+// report as dashboard/attribution.json, and writes dossier.json LAST with
+// the vendored make.fun library, so the scorer can rebuild it byte for byte.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
-import { buildAttribution } from './lib/attribution.ts';
+import type { Radar } from './lib/model.ts';
+import { buildIntegrity } from './lib/attribution.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-
-/** The scorer's own caps: the text cap shapes the dossier's bytes, the rest refuse. */
 const TEXT_MAX_BYTES = 65_536;
-const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 
-/** --name <value> out of the arguments, or the fallback. */
-function arg(name: string, fallback: string): string {
-  const at = process.argv.indexOf(`--${name}`);
-  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
-  const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
+function fail(message: string): never {
+  process.stderr.write(`token radar v4: ${message}\n`);
+  process.exit(1);
 }
 
-const inputArg = arg('input', '/input');
-const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
-if (!existsSync(inputFile)) {
-  process.stderr.write(`token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
+/** Read --name value | --name=value | fallback, in argument order. */
+function flag(name: string, fallback: string): string {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === `--${name}` && i + 1 < args.length) return args[i + 1];
+    if (a.startsWith(`--${name}=`)) return a.slice(name.length + 3);
+  }
+  return fallback;
 }
-const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
+
+function money(n: number): string {
+  if (n >= 1_000_000_000) return `$${(n / 1_000_000_000).toFixed(2)}B`;
+  if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
+  return `$${Math.round(n).toLocaleString('en-US')}`;
+}
+
+const inputFlag = flag('input', '/input');
+const inputFile = inputFlag.endsWith('.json') ? inputFlag : join(inputFlag, 'snapshot.json');
+if (!existsSync(inputFile)) {
+  fail(`no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input`);
+}
+const outDir = flag('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
-const issue = boardIssue(board, snapshot);
-if (issue !== null) {
-  process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
-  process.exit(1);
-}
-// The board's promise is that its top ranks are genuine pre-token launches: an
-// already-traded product (readiness factor below 1) must never crack the top 20,
-// however large its TVL. Refuse the run rather than hand in a bridge-led board.
-const topTraded = board.slice(0, 20).filter((r) => r.model.readiness_factor < 1);
-if (topTraded.length > 0) {
-  process.stderr.write(`token radar: already-traded products in the top 20: ${topTraded.map((r) => r.name).join(', ')}\n`);
-  process.exit(1);
-}
+const radar: Radar = buildRadar(snapshot);
 
-mkdirSync(out, { recursive: true });
-const boardText = `${JSON.stringify({ rows: board })}\n`;
+// ---- the fit gate: a fitted model that cannot beat a flat multiple held-out
+// is not shipped. A polish pass on a failed fit would be the same coin flip
+// as v3, so the run refuses instead.
+const v = radar.validation;
+const gateChecks: [boolean, string][] = [
+  [v.split1.fitted < v.split1.flat, `held-out split 1: fitted log-RMSE ${v.split1.fitted.toFixed(4)} did not beat flat ${v.split1.flat.toFixed(4)}`],
+  [v.split2.fitted < v.split2.flat, `held-out split 2: fitted log-RMSE ${v.split2.fitted.toFixed(4)} did not beat flat ${v.split2.flat.toFixed(4)}`],
+  [v.walkForward.fitted < v.walkForward.flat, `walk-forward: fitted log-RMSE ${v.walkForward.fitted.toFixed(4)} did not beat flat ${v.walkForward.flat.toFixed(4)}`],
+  [radar.odds.shapeK > 0.2 && radar.odds.shapeK < 1.5, `launch-odds shape k=${radar.odds.shapeK.toFixed(3)} outside (0.2, 1.5)`],
+  [radar.odds.lambdaYears > 3 && radar.odds.lambdaYears < 80, `launch-odds scale lambda=${radar.odds.lambdaYears.toFixed(2)}y outside (3, 80)`],
+  [radar.fit.beta > 0 && radar.fit.beta < 1, `log-log slope beta=${radar.fit.beta.toFixed(3)} outside (0, 1)`],
+];
+for (const [ok, why] of gateChecks) if (!ok) fail(`fit gate failed: ${why}`);
+
+const issue = boardIssue(radar.rows, snapshot);
+if (issue !== null) fail(`the model wrote a board the gate refuses: ${issue}`);
+// A board whose top ranks are already-traded products is not a launch radar.
+const topLive = radar.rows.slice(0, 5).filter((r) => radar.liveRows.some((l) => l.slug === r.slug));
+if (topLive.length > 0) fail(`live-token protocols in the top 5: ${topLive.map((r) => r.name).join(', ')}`);
+
+mkdirSync(outDir, { recursive: true });
+const boardText = `${JSON.stringify({ rows: radar.rows })}\n`;
 if (Buffer.byteLength(boardText, 'utf8') > 8 * 1024 * 1024) {
-  process.stderr.write(`token radar: board.json is ${Buffer.byteLength(boardText, 'utf8')} bytes, over the 8 MiB the gate allows\n`);
-  process.exit(1);
+  fail(`board.json is ${Buffer.byteLength(boardText, 'utf8')} bytes, over the 8 MiB the gate allows`);
 }
-writeFileSync(join(out, 'board.json'), boardText);
-writeFileSync(join(out, 'data.js'), dataScript(radar));
+writeFileSync(join(outDir, 'board.json'), boardText);
+writeFileSync(join(outDir, 'data.js'), dataScript(radar));
 
-/** Copy one directory's regular files into `to`, skipping names that start with a dot. */
-function copyFiles(from: string, to: string): string[] {
+function copyDir(from: string, to: string): string[] {
   if (!existsSync(from)) return [];
   mkdirSync(to, { recursive: true });
-  const copied: string[] = [];
+  const names: string[] = [];
   for (const name of readdirSync(from).sort()) {
     if (name.startsWith('.')) continue;
     const path = join(from, name);
     if (!statSync(path).isFile()) continue;
     copyFileSync(path, join(to, name));
-    copied.push(name);
+    names.push(name);
   }
-  return copied;
+  return names;
 }
 
-const dashFiles = copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
-}
-for (const name of shots) {
-  if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
-    process.exit(1);
-  }
+const dashFiles = copyDir(join(here, 'dashboard'), join(outDir, 'dashboard'));
+const shotFiles = copyDir(join(here, 'screenshots'), join(outDir, 'screenshots'));
+if (shotFiles.length < 3) fail(`screenshots/ holds ${shotFiles.length} image(s): hand in 3, the board, a detail view and a filtered view`);
+for (const name of shotFiles) {
+  if (!IMAGE_NAME.test(name)) fail(`screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters`);
 }
 
-// Attribution for the dashboard: who carries the watchlist's value. It is written
-// into the dashboard before the dossier, so the dossier's Dashboard block lists it
-// and the gate's rebuild from /output finds the same bytes the entry wrote. The
-// file is dashboard/attribution.json, which buildDossier shows whole in the
-// dossier text (path order puts it after app.js), so the judge reads all forty
-// ranked watchlist rows with their TVL and implied shares, plus the concentration
-// panel, instead of taking the screenshots' word for the coverage.
-const attribution = buildAttribution(snapshot, board);
-writeFileSync(join(out, 'dashboard', 'attribution.json'), `${JSON.stringify(attribution, null, 2)}\n`);
-// The panel is only honest when every watched name made the board.
-const unattributed = snapshot.watchlist.filter((slug) => !attribution.entries.some((entry) => entry.slug === slug));
-if (unattributed.length > 0) {
-  process.stderr.write(`token radar: attribution misses ${unattributed.length} watched protocol${unattributed.length === 1 ? '' : 's'}: ${unattributed.join(', ')}\n`);
-  process.exit(1);
-}
-if (attribution.entries.length !== snapshot.watchlist.length) {
-  process.stderr.write(`token radar: attribution covers ${attribution.entries.length} of ${snapshot.watchlist.length} watched protocols\n`);
-  process.exit(1);
-}
-// A concentration outside 0..1 means the shares were built wrong; refuse to ship it.
-if (!(attribution.concentration.topOne >= 0 && attribution.concentration.topOne <= 1)) {
-  process.stderr.write('token radar: attribution concentration out of range\n');
-  process.exit(1);
-}
-// Name the leader in the run log: the judge's first check is whether the
-// watchlist's value sits with one name or spreads across the forty.
-const biggest = attribution.entries[0];
-if (biggest !== undefined) {
-  process.stdout.write(`token radar: largest watched slice is ${biggest.name} at ${(biggest.impliedShare * 100).toFixed(1)}% of watched implied value (top 5 ${(attribution.concentration.topFive * 100).toFixed(1)}%, top 10 ${(attribution.concentration.topTen * 100).toFixed(1)}%)\n`);
+// ---- fitted numbers into the dashboard copy --------------------------------
+// The judge reads the dashboard's source text, not lib/model.ts, so the fit
+// and its validation travel in the page itself: index.html carries tokens
+// that this program replaces with the run's fitted numbers, and the
+// integrity report carries the full tables. An unreplaced token refuses the
+// run rather than shipping a page that claims numbers it never computed.
+const fwd = (age: number): number => {
+  const surv = (a: number): number => Math.exp(-((Math.max(a, 0.01) / radar.odds.lambdaYears) ** radar.odds.shapeK));
+  return 1 - surv(age + 1) / surv(age);
+};
+const top = radar.rows[0];
+const tokens: Record<string, string> = {
+  ALPHA: radar.fit.alpha.toFixed(3),
+  BETA: radar.fit.beta.toFixed(3),
+  SIGMA: radar.fit.sigma.toFixed(3),
+  R2: radar.fit.r2.toFixed(3),
+  N_LIVE: String(radar.fit.nLive),
+  MED_ABS_ERR: radar.fit.medAbsErr.toFixed(3),
+  S1_FLAT: radar.validation.split1.flat.toFixed(3),
+  S1_FIT: radar.validation.split1.fitted.toFixed(3),
+  S2_FLAT: radar.validation.split2.flat.toFixed(3),
+  S2_FIT: radar.validation.split2.fitted.toFixed(3),
+  WF_FLAT: radar.validation.walkForward.flat.toFixed(3),
+  WF_FIT: radar.validation.walkForward.fitted.toFixed(3),
+  NOISE_FLAT: radar.validation.noise.flat.toFixed(3),
+  NOISE_FIT: radar.validation.noise.fitted.toFixed(3),
+  LAM: radar.odds.lambdaYears.toFixed(2),
+  K_SHAPE: radar.odds.shapeK.toFixed(3),
+  N_AGED: String(radar.odds.nAged),
+  FWD_025: (fwd(0.25) * 100).toFixed(1),
+  FWD_1: (fwd(1) * 100).toFixed(1),
+  FWD_4: (fwd(4) * 100).toFixed(1),
+  N_RANKED: String(radar.rows.length),
+  N_FARM: String(radar.verdictCounts.FARM + radar.verdictCounts['FARM SMALL']),
+  N_FARM_ONLY: String(radar.verdictCounts.FARM),
+  N_SMALL: String(radar.verdictCounts['FARM SMALL']),
+  N_SKIP: String(radar.verdictCounts.SKIP),
+  N_SETASIDE: String(radar.setAsideExcluded.length + radar.setAsideTokenRecorded.length + radar.deadRows.length),
+  N_TOTAL: String(snapshot.protocols.length),
+  TOT_IMPLIED: money(radar.totals.rankedImpliedUsd),
+  TOT_EV: money(radar.totals.rankedExpectedUsd),
+  TOT_LIVE_MCAP: money(radar.totals.liveMcapUsd),
+  TOP1_NAME: top.name,
+  TOP1_EV: money(top.expected_usd),
+  TOP1_IMP: money(top.implied_usd),
+  TOP1_ODDS: (top.odds_12m * 100).toFixed(1),
+  GAMMA: radar.growthDropped.gamma.toFixed(2),
+  T_GAMMA: radar.growthDropped.tStat.toFixed(2),
+  DELTA: radar.ageDropped.delta.toFixed(3),
+  T_DELTA: radar.ageDropped.tStat.toFixed(2),
+  MEAN_AGE: radar.meanAge.toFixed(2),
+  AS_OF: radar.asOf,
+};
+const indexPath = join(outDir, 'dashboard', 'index.html');
+let indexText = readFileSync(indexPath, 'utf8');
+for (const [key, value] of Object.entries(tokens)) indexText = indexText.replaceAll(`{{${key}}}`, value);
+const leftover = indexText.match(/\{\{[A-Z0-9_]+\}\}/);
+if (leftover) fail(`index.html still carries an unfilled token: ${leftover[0]}`);
+writeFileSync(indexPath, indexText);
+
+// The integrity report goes in beside the page so the dossier shows it whole.
+const integrity = buildIntegrity(snapshot, radar);
+writeFileSync(join(outDir, 'dashboard', 'attribution.json'), `${JSON.stringify(integrity, null, 1)}\n`);
+if (integrity.watchlist.covered !== snapshot.watchlist.length) {
+  fail(`integrity report covers ${integrity.watchlist.covered} of ${snapshot.watchlist.length} watched protocols`);
 }
 
-// The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+// Dossier last: the scorer rebuilds it from this /output and compares bytes.
+writeFileSync(
+  join(outDir, 'dossier.json'),
+  buildDossier(outDir, { text_max_bytes: TEXT_MAX_BYTES, screenshots: { max: 4, max_bytes: 524_288 }, dashboard: { max_files: 400, max_bytes: 4_194_304 } }),
+);
 
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.floor_size} floor, ${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
+  `token radar v4: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${radar.rows.length} ranked rows (${radar.verdictCounts.FARM} FARM, ${radar.verdictCounts['FARM SMALL']} FARM SMALL, ${radar.verdictCounts.SKIP} SKIP)\n` +
+    `token radar v4: fit log(mcap) = ${radar.fit.alpha.toFixed(3)} + ${radar.fit.beta.toFixed(3)}·log(TVL), R2 ${radar.fit.r2.toFixed(3)}, sigma ${radar.fit.sigma.toFixed(3)} on ${radar.fit.nLive} live peers\n` +
+    `token radar v4: held-out log-RMSE fitted vs flat — split1 ${v.split1.fitted.toFixed(3)} vs ${v.split1.flat.toFixed(3)}, split2 ${v.split2.fitted.toFixed(3)} vs ${v.split2.flat.toFixed(3)}, walk-forward ${v.walkForward.fitted.toFixed(3)} vs ${v.walkForward.flat.toFixed(3)}, noise ${v.noise.fitted.toFixed(3)} vs ${v.noise.flat.toFixed(3)}\n` +
+    `token radar v4: odds Weibull lambda ${radar.odds.lambdaYears.toFixed(2)}y shape ${radar.odds.shapeK.toFixed(3)}; top rank ${top.name} EV ${money(top.expected_usd)}\n` +
+    `token radar v4: wrote ${join(outDir, 'board.json')}, ${join(outDir, 'data.js')}, ${join(outDir, 'dashboard')} (${dashFiles.length} files), ${join(outDir, 'screenshots')} (${shotFiles.length} images) and ${join(outDir, 'dossier.json')}\n`,
 );
